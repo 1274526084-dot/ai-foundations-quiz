@@ -55,6 +55,13 @@ body.dialog-fallback-open::before{content:"";position:fixed;top:0;right:0;bottom
 dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);margin:0;z-index:10}
 
 @media(max-width:355px){.option-result{font-size:.7rem}.option{gap:7px}}
+
+.wrong-tools{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;margin-top:10px;color:var(--muted);font-size:.86rem}
+.wrong-tools .repeat-wrong{color:#922c23;font-weight:800}
+.wrong-tools button{margin-left:auto;min-height:44px;border:1px solid #d4d2c4;border-radius:9px;padding:6px 11px;background:var(--card);color:var(--ink);font-weight:700}
+.wrong-tools button[aria-pressed=true]{border-color:#b38532;background:#fff1cf;color:#704909}
+.map-grid button{position:relative}
+.map-star{position:absolute;top:1px;right:3px;font-size:.67rem;color:#875a13;line-height:1.15}
 </style>
 </head>
 <body>
@@ -96,10 +103,18 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     wrong: { title: '回答错误', mark: '✕', short: '答错' },
     unscored: { title: '本题不计分', mark: '—', short: '不计分' },
   };
+  const wrongScopes = { all: '全部错题', repeat: '反复错', marked: '已标记' };
 
   function restore() {
     try { return JSON.parse(localStorage.getItem(key)) || {}; } catch { return {}; }
   }
+
+  function restoreWrongRound(round) {
+    if (!round || !has(wrongScopes, round.scope) || !Array.isArray(round.ids) || !Array.isArray(round.done)) return null;
+    const queueIds = round.ids.filter(id => questionById.has(id));
+    return { scope: round.scope, ids: queueIds, done: round.done.filter(id => queueIds.includes(id)) };
+  }
+
   const saved = restore();
   const state = {
     paper: has(papers, saved.paper) ? saved.paper : 'A',
@@ -109,6 +124,9 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     topic: has(topics, saved.topic) ? saved.topic : data.topics[0].id,
     sprintIds: Array.isArray(saved.sprintIds) ? saved.sprintIds.filter(id => questionById.has(id)) : [],
     sprintDone: Array.isArray(saved.sprintDone) ? saved.sprintDone.filter(id => questionById.has(id)) : [],
+    wrongRound: restoreWrongRound(saved.wrongRound),
+    wrongCounts: saved.wrongCounts || {},
+    wrongMarks: saved.wrongMarks || {},
   };
   let selected = [];
   let typed = '';
@@ -123,16 +141,24 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
   const runKey = () => {
     if (state.mode === 'topic') return `topic/${state.topic}`;
     if (state.mode === 'sprint') return 'sprint';
+    if (state.mode === 'wrong') return 'wrong';
     return [state.paper, state.mode, state.mode === 'basic' ? state.kind : ''].join('/');
   };
   const savedStatus = id => state.attempts[id] && state.attempts[id].status;
-  const wrongQuestions = () => ids.filter(q => savedStatus(q.id) === 'wrong');
+  const wrongCount = id => has(state.wrongCounts, id) ? state.wrongCounts[id] : Number(savedStatus(id) === 'wrong');
+  const isMarked = id => Boolean(state.wrongMarks[id]);
+  const wrongQuestions = (scope = 'all') => ids.filter(q => {
+    const marked = isMarked(q.id);
+    if (scope === 'marked') return marked;
+    const inNotebook = marked || savedStatus(q.id) === 'wrong';
+    return inNotebook && (scope !== 'repeat' || wrongCount(q.id) >= 2);
+  });
   const topicQuestions = topic => ids.filter(q => q.topic === topic);
   function queue() {
     if (state.mode === 'review') return [];
     if (state.mode === 'topic') return topicQuestions(state.topic);
     if (state.mode === 'sprint') return state.sprintIds.map(id => questionById.get(id));
-    if (state.mode === 'wrong') return wrongQuestions();
+    if (state.mode === 'wrong') return state.wrongRound.ids.map(id => questionById.get(id));
     const paper = papers[state.paper];
     if (state.mode === 'practical') return paper.practical;
     return state.kind === 'all' ? paper.questions : paper.questions.filter(q => q.kind === state.kind);
@@ -162,10 +188,23 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     } else if (state.mode === 'topic' || state.mode === 'sprint') {
       const count = state.mode === 'sprint' ? state.sprintDone.length : entries.filter(q => state.attempts[q.id]).length;
       byId('toolbar').innerHTML = `${btn('查看知识总结','mode','class="quiet" data-id="review"')}<span class="total">${state.mode==='sprint'?'考前冲刺':escape(topics[state.topic].name)} · 已答 ${count}/${entries.length}</span>`;
+    } else if (state.mode === 'wrong') {
+      const round = state.wrongRound;
+      const scopes = Object.entries(wrongScopes).map(([scope,title]) => `<option value="${scope}" ${round.scope===scope?'selected':''}>${title}</option>`).join('');
+      byId('toolbar').innerHTML = `<label><span>练习范围</span><select id="wrong-scope" aria-label="错题练习范围">${scopes}</select></label><span class="total">本轮已答 ${round.done.length}/${entries.length}</span>`;
     } else {
-      byId('toolbar').innerHTML = `<span>${state.mode==='wrong'?'全部试卷':`${state.paper} 卷`}</span><span class="total">${entries.length} ${state.mode==='wrong'?'道错题':'项实操'}</span>`;
+      byId('toolbar').innerHTML = `<span>${state.paper} 卷</span><span class="total">${entries.length} 项实操</span>`;
     }
     byId('open-map').disabled = entries.length === 0;
+  }
+
+  function wrongQuestionTools(q, attempt) {
+    const marked = isMarked(q.id);
+    if (state.mode !== 'wrong' && !(attempt && (marked || attempt.status === 'wrong'))) return '';
+    const count = wrongCount(q.id);
+    const label = count >= 2 ? `反复错 · 已错 ${count} 次` : count ? '已错 1 次' : '';
+    const mark = btn(marked ? '★ 已标记' : '☆ 标记重点', 'mark-wrong', `id="mark-wrong" aria-pressed="${marked}"`);
+    return `<div class="wrong-tools">${label ? `<span class="${count>=2?'repeat-wrong':''}">${label}</span>` : ''}${mark}</div>`;
   }
 
   function renderQuestion(q, index, count) {
@@ -190,11 +229,12 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     }
     const field = q.kind === 'blank' ? `<input id="fill" class="fill-field" type="text" aria-label="填写答案" autocomplete="off" spellcheck="false" placeholder="填写你的答案" value="${escape(revealed ? attempt.value[0] : typed)}" ${revealed?'readonly':''}>` : `<div class="options" role="group" aria-label="选项">${options}</div>`;
     const progress = `<div class="scoreline" role="progressbar" aria-label="当前题号" aria-valuemin="1" aria-valuenow="${index+1}" aria-valuemax="${count}"><span style="width:${(index+1)/count*100}%"></span></div>`;
-    return `${progress}<article class="question"><div class="question-top"><span class="tag">${q.paper} 卷 · ${kinds[q.kind]} ${q.number}</span><span class="question-count">${index+1} / ${count}</span></div><h2 class="prompt" id="question-title" tabindex="-1">${attention(q.prompt)}</h2>${q.code?`<pre class="code"><code>${escape(q.code)}</code></pre>`:''}${field}${details}</article>`;
+    return `${progress}<article class="question"><div class="question-top"><span class="tag">${q.paper} 卷 · ${kinds[q.kind]} ${q.number}</span><span class="question-count">${index+1} / ${count}</span></div><h2 class="prompt" id="question-title" tabindex="-1">${attention(q.prompt)}</h2>${wrongQuestionTools(q, attempt)}${q.code?`<pre class="code"><code>${escape(q.code)}</code></pre>`:''}${field}${details}</article>`;
   }
 
   function visibleAttempt(q) {
     if (!q || q.id === retrying || (state.mode==='sprint' && !state.sprintDone.includes(q.id))) return null;
+    if (state.mode === 'wrong' && !state.wrongRound.done.includes(q.id)) return null;
     const attempt = state.attempts[q.id];
     return attempt && Array.isArray(attempt.value) && has(results, attempt.status) ? attempt : null;
   }
@@ -237,7 +277,20 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     const optional = graded && current.answer.length === 0;
     const ready = optional || (current.kind === 'blank' ? Boolean(typed.trim()) : selected.length > 0);
     const main = showSubmit ? btn(optional?'查看说明':'确认答案','submit',`class="primary" id="submit" ${ready?'':'disabled'}`) : btn(last?'查看进度':'继续下一题',last?'map':'next','class="primary"');
-    byId('navigation').innerHTML = `<div class="site-width nav-inner">${btn('上一题','prev',index?'':'disabled')}${main}${showSubmit?btn(last?'题号':'先跳过',last?'map':'next'):btn('题号','map')}</div>`;
+    const finishedRound = state.mode === 'wrong' && state.wrongRound.done.length === entries.length;
+    const extra = showSubmit ? btn(last?'题号':'先跳过',last?'map':'next') :
+      last && finishedRound ? btn('再练一轮','restart-wrong') : btn('题号','map');
+    byId('navigation').innerHTML = `<div class="site-width nav-inner">${btn('上一题','prev',index?'':'disabled')}${main}${extra}</div>`;
+  }
+
+  function renderEmpty() {
+    const empty = {
+      all: ['还没有错题', '答错的基础题会出现在这里，方便集中复习。'],
+      repeat: ['还没有反复错题', '在错题本里，可以集中练已答错两次及以上的题。'],
+      marked: ['还没有已标记错题', '在错题上点「标记重点」，就能在这里集中练习。'],
+    };
+    const [title, description] = empty[state.mode === 'wrong' ? state.wrongRound.scope : 'all'];
+    return `<div class="empty"><h2>${title}</h2><p>${description}</p></div>`;
   }
 
   function render(scroll = false) {
@@ -249,7 +302,7 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     if (state.mode === 'review') {
       byId('content').innerHTML = reviewPage();
     } else if (!current) {
-      byId('content').innerHTML = '<div class="empty"><h2>还没有错题</h2><p>答错的基础题会出现在这里，方便集中复习。</p></div>';
+      byId('content').innerHTML = renderEmpty();
     } else {
       byId('content').innerHTML = state.mode === 'practical' ? renderPractical(current) : renderQuestion(current, at, entries.length);
     }
@@ -270,6 +323,13 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     render(Boolean(id));
   }
 
+  function startWrongRound(scope) {
+    state.mode = 'wrong';
+    state.wrongRound = { scope, ids: wrongQuestions(scope).map(q => q.id), done: [] };
+    delete state.cursors[runKey()];
+    focusQuestion();
+  }
+
   const normalize = str => String(str).normalize('NFKC').trim().toLowerCase().replace(/[\s。！]+/g,'');
   function checkAnswer(q, value) {
     if (!q.answer.length) return 'unscored';
@@ -286,8 +346,12 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     if (!current || state.mode==='practical' || visibleAttempt(current)) return;
     const result = current.kind==='blank' ? [typed.trim()].filter(Boolean) : selected;
     if (!result.length && current.answer.length) return;
-    state.attempts[current.id] = { value:result, status:checkAnswer(current,result) };
+    const status = checkAnswer(current,result);
+    const count = wrongCount(current.id) + Number(status === 'wrong');
+    if (count) state.wrongCounts[current.id] = count;
+    state.attempts[current.id] = { value:result, status };
     if (state.mode==='sprint' && !state.sprintDone.includes(current.id)) state.sprintDone.push(current.id);
+    if (state.mode === 'wrong') state.wrongRound.done.push(current.id);
     retrying = null;
     persist();
     render();
@@ -339,14 +403,16 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     }
     const dialog = byId('map');
     dialog.classList.remove('image-dialog');
-    byId('map-title').textContent = state.mode==='sprint' ? `冲刺进度 · ${state.sprintDone.length}/16` : '题号导航';
+    byId('map-title').textContent = state.mode==='sprint' ? `冲刺进度 · ${state.sprintDone.length}/16` :
+      state.mode === 'wrong' ? `错题重练 · ${state.wrongRound.done.length}/${state.wrongRound.ids.length}` : '题号导航';
     const summary = state.mode==='sprint' ? `<p>${important('本轮答对 '+state.sprintDone.filter(id=>savedStatus(id)==='correct').length+' 题')}</p>` : '';
     byId('map-body').innerHTML = summary + Object.entries(groups).map(([label, group]) => `<section class="map-section"><h3>${label}</h3><div class="map-grid">${group.map((item,i) => {
       const attempt = visibleAttempt(item);
       const status = attempt ? attempt.status : 'new';
       const result = results[status];
       const number = state.mode==='sprint' ? i+1 : (item.number || item.section);
-      return btn(`${escape(number)}${result ? `<span aria-hidden="true" class="map-mark">${result.mark}</span>` : ''}`,'jump',`data-id="${item.id}" data-status="${status}" aria-current="${Boolean(current && item.id===current.id)}" aria-label="${escape(label)} 第 ${number} 题 ${result ? result.short : '未作答'}"`);
+      const marked = isMarked(item.id);
+      return btn(`${escape(number)}${result ? `<span aria-hidden="true" class="map-mark">${result.mark}</span>` : ''}${marked ? '<span class="map-star" aria-hidden="true">★</span>' : ''}`,'jump',`data-id="${item.id}" data-status="${status}" aria-current="${Boolean(current && item.id===current.id)}" aria-label="${escape(label)} 第 ${number} 题 ${result ? result.short : '未作答'}${marked?'，已标记重点':''}"`);
     }).join('')}</div></section>`).join('');
     openDialog(dialog);
   }
@@ -388,6 +454,8 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
     if (action === 'topic-practice') { state.mode='topic'; return focusQuestion(state.cursors[runKey()] || queue()[0].id); }
     if (action === 'new-sprint') return beginSprint();
     if (action === 'resume-sprint') { state.mode='sprint'; return focusQuestion(state.cursors[runKey()] || queue()[0].id); }
+    if (action === 'mode' && id === 'wrong') return startWrongRound('all');
+    if (action === 'restart-wrong') return startWrongRound(state.wrongRound.scope);
     if (action === 'paper' || action === 'mode') {
       if (action === 'paper') { state.paper = id; if(state.mode==='wrong') state.mode = 'basic'; }
       else state.mode = id;
@@ -408,9 +476,17 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
       byId('submit').disabled = !selected.length;
     }
     if (action === 'submit') submit();
+    if (action === 'mark-wrong' && current) {
+      if (isMarked(current.id)) delete state.wrongMarks[current.id];
+      else state.wrongMarks[current.id] = true;
+      persist();
+      render();
+      const mark = byId('mark-wrong');
+      if (mark) mark.focus({preventScroll:true});
+    }
     if (action === 'retry' && current) {
       const q = current;
-      if (state.mode === 'wrong') { state.mode='basic'; state.paper=q.paper; state.kind='all'; }
+      if (state.mode === 'wrong') state.wrongRound.done = state.wrongRound.done.filter(id => id !== q.id);
       state.cursors[runKey()] = q.id;
       retrying = q.id;
       selected = [];
@@ -419,13 +495,8 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
       render(true);
     }
     if (action === 'accept' && current) {
+      state.wrongCounts[current.id] = Math.max(0, wrongCount(current.id) - 1);
       state.attempts[current.id].status = 'correct';
-      if (state.mode === 'wrong') {
-        state.mode = 'basic';
-        state.paper = current.paper;
-        state.kind = 'all';
-        state.cursors[runKey()] = current.id;
-      }
       persist();
       render();
       focusResult();
@@ -433,6 +504,10 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
   });
   document.addEventListener('change', event => {
     if (event.target.id === 'kind') { state.kind = event.target.value; focusQuestion(); byId('kind').focus({preventScroll:true}); }
+    if (event.target.id === 'wrong-scope') {
+      startWrongRound(event.target.value);
+      byId('wrong-scope').focus({preventScroll:true});
+    }
   });
   document.addEventListener('input', event => {
     if (event.target.id === 'fill') {
@@ -461,7 +536,8 @@ dialog.dialog-fallback[open]{display:block;position:fixed;top:50%;left:50%;trans
       }
     }
   });
-  render();
+  if (state.mode === 'wrong' && !state.wrongRound) startWrongRound('all');
+  else render();
 })();
 </script>
 </body>
